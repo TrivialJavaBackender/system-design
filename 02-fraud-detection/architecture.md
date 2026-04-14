@@ -34,7 +34,7 @@ graph TB
     ML["ML Score Service<br/>(optional, async)"]
     RDB[("Rules DB<br/>PostgreSQL")]
     RCACHE["Rules Cache<br/>(Redis)"]
-    FDB[("Fraud Events DB<br/>PostgreSQL)"]
+    FDB[("Fraud Events DB<br/>(PostgreSQL)"]
     MQ["SQS Queue<br/>(fraud events)"]
     CM["Case Management<br/>(review queue)"]
     FB["Feedback Processor<br/>(labels → learning)"]
