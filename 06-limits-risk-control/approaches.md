@@ -205,6 +205,99 @@ If any level fails after a previous level already incremented, roll back the pre
 
 ---
 
+### Option C: Caffeine L1 + Redis L2 for limit configuration
+**How it works:** Limit configuration (not counters) cached in Caffeine (in-process, TTL=60s) per JVM. Counter state (running spend, velocity) always in Redis — never in L1 (to avoid split-brain on counter values). On limit config change: write to DB, invalidate Redis, Caffeine expires via TTL.
+
+**Pros:**
+- Limit configuration is rarely updated (a user's daily limit doesn't change every second) → high L1 hit rate
+- Reduces Redis load for config lookups by ~95%
+- Counter state in Redis only → no divergence between JVM instances on running spend
+
+**Cons:**
+- Config changes take up to 60 seconds to propagate (TTL expiry). Acceptable for limit changes (the 60s window is a known trade-off).
+- Two-tier cache adds complexity
+
+**NeoBank interview recommendation:** The L1/L2 split — L1 for config, Redis for counters — is the right mental model. Separating configuration (slow-changing) from counter state (fast-changing) prevents the most dangerous failure modes.
+
+---
+
+### Option C: Hazelcast for distributed limit counters
+**How it works:** Hazelcast distributed map stores running limit counters per user. Entry processors execute the check-and-increment atomically on the node owning that user's data — no network round trip for the read-modify-write cycle.
+
+**Pros:**
+- Distributed: user limit counters sharded across Hazelcast nodes — no single Redis node handling all 10M users
+- Atomic entry processors: check-and-increment without Lua scripts
+- Near Cache: L1 copy in the application JVM for limit configuration reads (zero Redis round trips for config)
+- Backup copies: each partition has configurable replicas — survives node failure
+
+**Cons:**
+- JVM-only: if your limits service is not Java/JVM, this is not available
+- More complex to operate than Redis (requires Hazelcast cluster management)
+- Limit counters in memory: at 10M users × 3 limit types × ~100 bytes each = ~3GB — fits comfortably, but must plan for growth
+
+**When to choose:** If you're a JVM shop and Redis is becoming a hot-spot bottleneck for limit counters. Entry processors' colocation advantage is real at very high throughput.
+
+**NeoBank interview recommendation:** A valid Redis alternative for the limit counter store. Redis + Lua scripts are simpler to operate. Mention Hazelcast when asked about alternatives or at higher scale.
+
+---
+
+### Option D: DynamoDB for limit counters
+**How it works:** Each user's daily spend stored as a DynamoDB item. Conditional update: `UpdateExpression: "SET spent = spent + :amount" ConditionExpression: "spent + :amount <= :limit"`. Returns 400 ConditionalCheckFailedException if limit exceeded.
+
+**Pros:**
+- Fully managed: scales automatically with no cluster configuration
+- Conditional writes are natively atomic — no Lua scripts required
+- TTL for automatic counter reset: set item TTL = midnight, counter automatically deleted
+
+**Cons:**
+- Higher latency than Redis: DynamoDB single-digit milliseconds vs Redis <1ms — at 10K RPS limit checks, adds ~10ms to each payment authorization
+- Cost: at 10K writes/s, DynamoDB costs significantly more than ElastiCache Redis
+- Cannot do cross-key atomic operations (checking all three limit levels atomically requires a transaction, limited to 25 operations)
+
+**When to choose:** If you want fully managed auto-scaling for limit counters with zero cluster operations. The latency cost vs Redis must be acceptable within your authorization latency budget.
+
+**NeoBank interview recommendation:** Interesting for simplicity of operations. The latency addition is the real concern — at 10K RPS with a 300ms authorization budget, the extra 10ms matters. Redis is faster and cheaper.
+
+---
+
+## Decision 6: Limit Event Stream
+
+### Option A: Redis Pub/Sub for limit breach notifications (Recommended)
+**How it works:** When a limit is hit, publish `PUBLISH limit:breach "{user_id, limit_type, amount}"` to a Redis channel. Risk monitoring service subscribes and triggers alerts.
+
+**Pros:** Already using Redis. Zero additional infrastructure. Sub-millisecond notification.
+**Cons:** Fire-and-forget — if the subscriber is down, the breach event is lost.
+
+**NeoBank interview recommendation:** Sufficient for internal alerting. Pair with DB record of breach for audit trail.
+
+---
+
+### Option B: SQS for limit breach events
+**How it works:** On limit breach, publish to a `limit-breaches` SQS queue. Risk team's monitoring service consumes the queue. DLQ for failed processing.
+
+**Pros:** Durable — events survive subscriber restart. DLQ for failed processing. Decouples the limits service from the risk monitoring service.
+**Cons:** Adds ~50-100ms latency vs Redis Pub/Sub. Requires SQS setup.
+
+**NeoBank interview recommendation:** More robust than Redis Pub/Sub for durable breach notifications. Use if the risk monitoring team needs guaranteed delivery for compliance reporting.
+
+---
+
+### Option C: Redis Streams for limit audit log
+**How it works:** Every limit check result (`XADD limit:audit * user_id usr_123 limit_type DAILY_SPEND result APPROVED amount 1500 ...`) written to a Redis Stream. Risk analytics reads from the stream to build velocity reports.
+
+**Pros:**
+- In-memory audit log with consumer group replay
+- Risk analytics team can replay from any offset to recalculate velocity patterns
+- Persistent within stream size (can configure max length)
+
+**Cons:**
+- Memory-limited: at 10K limit checks/s × 100 bytes = 1MB/s → 86GB/day — must trim aggressively (keep last hour only)
+- For long-term audit, must drain stream to a database
+
+**NeoBank interview recommendation:** Useful for short-window analytics (last hour of limit activity). Supplement with a PostgreSQL limit_audit table for compliance records.
+
+---
+
 ## Decision 5: Limit Reset Strategy
 
 ### Option A: Calendar-based reset (midnight UTC)

@@ -178,6 +178,66 @@ FOR UPDATE;
 
 ---
 
+### Option C: CockroachDB
+**How it works:** Distributed SQL with PostgreSQL wire compatibility. Serializable isolation across distributed nodes. Horizontal sharding built-in. Multi-region active-active.
+
+**Pros:**
+- Horizontal scaling with full ACID guarantees — addresses PostgreSQL's vertical scaling ceiling
+- Multi-region: ledger entries written in the user's home region, replicated globally
+- CHECK constraints, SELECT FOR UPDATE, and row-level locking — all work as in PostgreSQL
+- PostgreSQL-compatible: minimal application code changes
+
+**Cons:**
+- Higher latency than single-node PostgreSQL: distributed consensus on every write adds 5-15ms
+- More expensive than RDS PostgreSQL (CockroachDB Cloud pricing)
+- Serializable isolation under high contention → more transaction retries (CockroachDB retries automatically but increases P99 latency)
+
+**When to choose:** When NeoBank expands to multiple geographic regions and needs to minimize cross-region latency for balance updates (user in Singapore shouldn't hit a UK database). CockroachDB allows the ledger to be locally written in the user's region.
+
+**NeoBank interview recommendation:** Right answer for multi-region expansion without application-level sharding. At single-region scale, PostgreSQL is simpler and cheaper.
+
+---
+
+### Option D: ScyllaDB for the ledger (append-only writes)
+**How it works:** Use ScyllaDB exclusively for the append-only ledger_entries table. Balance is maintained in PostgreSQL. On each transaction, write the ledger entry to ScyllaDB (append-only, no updates) and update the balance in PostgreSQL.
+
+**Pros:**
+- ScyllaDB handles high write throughput for ledger entries without the InnoDB write amplification of PostgreSQL
+- Sub-millisecond P99 write latency (no JVM GC pauses)
+- Partition key = account_id → all of a user's entries on the same shard
+
+**Cons:**
+- Split architecture: two databases for one domain — complex consistency model
+- Ledger entries in ScyllaDB + balance in PostgreSQL must be kept in sync
+- If ScyllaDB write succeeds but PostgreSQL balance update fails → inconsistency
+- No transactions across the two systems
+
+**When to choose:** Only if PostgreSQL write throughput for ledger entries is demonstrably insufficient (>50K ledger writes/s). At 20K RPS (40K ledger entries — debit + credit), PostgreSQL handles it.
+
+**NeoBank interview recommendation:** An interesting architecture for very high write volume. The split-database consistency problem makes this difficult to recommend unless PostgreSQL is genuinely the bottleneck.
+
+---
+
+### Option E: DynamoDB for ledger entries
+**How it works:** Append-only ledger entries in DynamoDB. Each item: `{account_id (PK), entry_id (SK), amount, entry_type, created_at}`. Balance stored in a separate `accounts` DynamoDB item, updated with conditional writes.
+
+**Pros:**
+- Scales automatically without sharding configuration
+- Conditional writes for balance updates: `ConditionExpression: "balance >= :amount"` — prevents negative balance without SELECT FOR UPDATE
+- TTL for archiving old entries automatically
+
+**Cons:**
+- Conditional writes provide optimistic locking — under contention (many simultaneous debits on same account), retry rate increases
+- No `CHECK (balance >= 0)` at the DB level — application must use ConditionExpression
+- Complex historical balance queries — DynamoDB has no SUM aggregate; must read all entries and sum in application
+- Cost at high volume: 40K writes/s × 2 capacity units/write = 80K WCUs/s ($288/hour at standard pricing)
+
+**When to choose:** If you're all-in on DynamoDB/AWS and need auto-scaling for ledger writes. For a funded fintech, the cost and complexity of PostgreSQL + PgBouncer is lower.
+
+**NeoBank interview recommendation:** Interesting point to raise about DynamoDB's conditional writes as an alternative to SELECT FOR UPDATE. But the lack of aggregate queries and high cost at this scale make PostgreSQL the right answer.
+
+---
+
 ## Decision 6: Historical Balance Query Strategy
 
 ### Option A: Ledger scan with checkpoint (Recommended)
@@ -210,6 +270,57 @@ LIMIT 1;
 **Cons:** O(account lifetime) — too slow for accounts with years of history.
 
 **NeoBank interview recommendation:** Only for accounts with short history. Not scalable.
+
+---
+
+## Decision 8: Balance Read Caching
+
+### Option A: No cache — read from DB directly (Recommended for write path)
+**Why:** Cached balance on the write path risks double-spend. Always read balance from the primary DB under SELECT FOR UPDATE.
+
+---
+
+### Option B: Redis cache for display balance (read path only)
+**How it works:** After each balance update, write the new balance to Redis: `SET balance:{account_id} {balance} EX 60`. The mobile app's balance display reads from Redis. The payment authorization path always reads from PostgreSQL.
+
+**Pros:** Reduces PostgreSQL load for balance display (high read volume). Sub-millisecond response for the UI.
+**Cons:** Display can be up to 60 seconds stale. Acceptable for display, not for authorization.
+
+**NeoBank interview recommendation:** Separate display reads (Redis, stale OK) from authorization reads (PostgreSQL, always fresh). Make this distinction explicit in your design.
+
+---
+
+### Option C: Memcached for balance display
+**How it works:** Same pattern as Redis for the display balance. Memcached's multi-get allows fetching multiple account balances in a single round trip (useful for displaying balances across multi-currency accounts).
+
+**Pros:**
+- Multi-get: fetch GBP, EUR, USD balances in one command → single round trip for a multi-currency dashboard
+- Simpler than Redis for this use case (just get/set, no data structures needed)
+
+**Cons:**
+- No persistence — balance cache is lost on restart (fine since DB is authoritative)
+- No replication — a Memcached node failure means cache miss → DB fallback
+
+**NeoBank interview recommendation:** Memcached's multi-get is a genuine advantage for multi-currency balance display. If Redis is already in the stack, use Redis pipeline for the same effect.
+
+---
+
+### Option D: Hazelcast Near Cache for balance reads
+**How it works:** Hazelcast distributed map stores account balances. Each Notification Service JVM maintains a Near Cache (L1 local copy) of recently accessed balances. Invalidation messages propagate when the canonical balance changes.
+
+**Pros:**
+- Near Cache eliminates network round trips for hot accounts (e.g., merchant account receiving many payments)
+- Invalidation-based: when balance changes, all Near Cache copies are invalidated immediately
+- Distributed: no single Redis node as a hotspot for a high-throughput merchant account
+
+**Cons:**
+- Hazelcast Near Cache invalidation adds complexity — distributed invalidation can have lag under partition
+- Balance authorization must bypass Near Cache and read from PostgreSQL (SELECT FOR UPDATE)
+- Operational overhead of Hazelcast cluster
+
+**When to choose:** When a small number of "hot" accounts (high-volume merchants, internal settlement accounts) are read millions of times per second for display purposes, and Redis becomes a bottleneck for those specific keys.
+
+**NeoBank interview recommendation:** Niche — Redis handles the hot account read pattern well with read replicas. Mention Hazelcast Near Cache as a theoretical optimization for extreme hot-key scenarios.
 
 ---
 

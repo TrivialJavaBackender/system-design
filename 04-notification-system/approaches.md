@@ -48,6 +48,87 @@
 
 ---
 
+### Option D: Apache Pulsar
+**How it works:** Unified messaging and streaming platform. Supports both competing-consumer (queue semantics, like SQS) and fan-out (stream semantics, like Kafka) on the same topic. Tiered storage automatically offloads old messages to S3.
+
+**Pros:**
+- Priority queue natively: Pulsar supports topic priority levels — CRITICAL topic consumers get higher scheduling priority over MARKETING topic consumers, within the same broker
+- Delayed message delivery: schedule a notification at exactly 10:00 AM without a separate scheduler service — `producer.sendAsync(msg, deliverAfter=30min)`
+- Unified queue + stream: analytics team and notification team consume the same event stream independently
+- Tiered storage: marketing campaigns generate millions of messages — old messages automatically moved to S3 at near-zero cost
+
+**Cons:**
+- Complex to operate: brokers + Apache BookKeeper + ZooKeeper — three subsystems
+- Less mature than SQS/Kafka ecosystem
+- No managed cloud service equivalent to SQS (Astra Streaming by DataStax exists but less common)
+
+**When to choose:** If you need native message scheduling (deliver at time T) and both queue and stream semantics on the same infrastructure. Also compelling if you want to replace both SQS and Kafka with one system.
+
+**NeoBank interview recommendation:** A legitimate alternative. In practice, SQS + delayed message delivery covers the scheduling need. Mention Pulsar if asked "are there alternatives to SQS for this?"
+
+---
+
+### Option E: Redis Streams
+**How it works:** Redis data structure providing a persistent log (`XADD`, `XREADGROUP`, `XACK`). Each notification event is added to a stream. Multiple consumer groups (push sender, email sender, SMS sender) read independently. Failed messages (not acknowledged) are redelivered automatically.
+
+**Pros:**
+- Already in your stack: Redis is used for preference caching — zero new infrastructure
+- Sub-millisecond event delivery
+- Consumer groups: push, email, and SMS consumers each have independent offsets
+- Persistent within memory limits
+- Pending entries list: tracks unacknowledged messages for retry
+
+**Cons:**
+- Memory-limited: at 20K notifications/s, each message ~1KB → 20MB/s → 1.7TB/day uncompressed — must trim aggressively (e.g., keep last 1 hour)
+- No DLQ: failed messages must be handled manually (move to a separate dead-letter stream)
+- Single Redis shard for a stream is a bottleneck at very high throughput
+
+**When to choose:** For lower-volume notification pipelines or intra-service communication within the notification domain. Not suitable as the primary message bus at 20K notifications/s due to memory constraints.
+
+**NeoBank interview recommendation:** Mention as a lightweight alternative within the notification service internal pipeline. Not a replacement for SQS at 20K/s throughput.
+
+---
+
+### Option F: NATS JetStream
+**How it works:** NATS with JetStream persistence. Ultra-low latency (<1ms). Single binary. At-least-once delivery with consumer groups and message acknowledgment.
+
+**Pros:**
+- Lowest latency of any option: sub-millisecond even at high load
+- Simple to operate: single binary, no external dependencies (no ZooKeeper, no BookKeeper)
+- Supports both push and pull consumers
+- Subject-based routing with wildcards: `notify.critical.>`, `notify.marketing.>`
+
+**Cons:**
+- Smaller ecosystem and community than Kafka or SQS
+- No managed cloud service
+- Less battle-tested at very high scale (millions of messages/s)
+
+**When to choose:** For latency-sensitive notification delivery where sub-millisecond matters — OTP delivery path where every millisecond counts. NATS JetStream can bridge the gap between receiving the OTP event and delivering to the SMS sender faster than SQS.
+
+**NeoBank interview recommendation:** Interesting for the CRITICAL queue path only. Operational simplicity is a genuine advantage. Niche — mention if asked about ultra-low latency messaging alternatives.
+
+---
+
+### Option G: Google Cloud Pub/Sub
+**How it works:** Fully managed messaging on GCP. Topics with multiple subscriptions. Scales automatically. At-least-once delivery. Dead-letter topics, message ordering per key.
+
+**Pros:** Fully managed (like SQS but on GCP). Ordering keys (like SQS FIFO). Push subscriptions (Pub/Sub POSTs to your HTTP endpoint).
+**Cons:** GCP-only. Higher latency than SQS. Billing by byte volume.
+
+**NeoBank interview recommendation:** Functionally equivalent to SQS/SNS for this use case. Choose based on cloud provider. If on GCP, Pub/Sub is the right answer.
+
+---
+
+### Option H: Azure Service Bus
+**How it works:** Microsoft's managed messaging service. Topics with subscriptions (SNS fan-out equivalent). Queues with dead-lettering. Message sessions for ordering. Built-in deduplication (like SQS FIFO) with MessageId.
+
+**Pros:** Fully managed on Azure. Sessions provide strict ordering. 80GB queue size. Built-in deduplication within a configurable window.
+**Cons:** Azure-only. Higher cost than SQS at high volume.
+
+**NeoBank interview recommendation:** The right answer if on Azure. Same pattern as SQS/SNS — Topics (like SNS) fan out to Queues (like SQS).
+
+---
+
 ## Decision 2: Priority Queue Design
 
 ### Option A: Separate queues per priority tier (Recommended)
@@ -212,3 +293,95 @@ ON CONFLICT (idempotency_key) DO NOTHING;
 **Cons:** Extra network call per notification. At 20K notifications/s, adds 20K extra service calls/s.
 
 **NeoBank interview recommendation:** OVERENGINEERING. Template rendering is a pure function — no reason to make it a separate service.
+
+---
+
+## Decision 7: Notification Storage Database
+
+### Option A: PostgreSQL (Recommended)
+**How it works:** `notifications` table with idempotency_key UNIQUE constraint, status column, retry_count. Full ACID for deduplication and status updates.
+
+**NeoBank interview recommendation:** Right answer for the primary notification store.
+
+---
+
+### Option B: DynamoDB
+**How it works:** Store each notification as a DynamoDB item. Partition key = `user_id`, sort key = `created_at` (for history queries). Global Secondary Index on `idempotency_key` for deduplication.
+
+**Pros:**
+- Scales horizontally automatically — at 20K writes/s, DynamoDB scales without configuration
+- TTL attribute: automatically deletes notifications older than 90 days (GDPR data retention)
+- No schema migration: add new notification types without ALTER TABLE
+- Per-user notification history queries are efficient (partition key = user_id)
+
+**Cons:**
+- GSI on idempotency_key is eventually consistent by default — deduplication window has a lag
+- Transactions: checking idempotency_key (GSI) and writing the notification in one atomic operation requires a TransactWriteItem — limited to 25 items
+- Complex queries (e.g., "all PENDING notifications older than 5 minutes") require a scan or additional GSI
+
+**When to choose:** If you expect notification volume to exceed 50K writes/s and don't want to shard PostgreSQL. DynamoDB auto-scaling handles this without configuration.
+
+**NeoBank interview recommendation:** Valid at very high scale. The GSI consistency caveat for deduplication is a real concern — supplement with a PostgreSQL dedup table if using DynamoDB as the primary store.
+
+---
+
+### Option C: MongoDB
+**How it works:** Each notification as a document. Flexible structure per notification type (OTP has different fields than marketing). Atlas MongoDB includes Time To Live indexes for automatic expiry.
+
+**Pros:**
+- Flexible schema: marketing notifications have campaign_id, A/B test variant; payment notifications have amount, counterparty — no NULL columns
+- TTL index: `db.notifications.createIndex({ "created_at": 1 }, { expireAfterSeconds: 7776000 })`
+- Rich update operators: `$push` to append delivery attempts without a separate table
+
+**Cons:**
+- Multi-document transactions needed for atomic deduplication — adds overhead
+- Less familiar to most backend teams than PostgreSQL
+- No native UNIQUE constraint enforcement across replica sets without a unique index + multi-document transaction
+
+**When to choose:** If notification types vary greatly in structure and schema flexibility is valued over relational querying.
+
+**NeoBank interview recommendation:** PostgreSQL with JSONB for notification metadata covers the schema flexibility need. No reason to introduce MongoDB unless the team is already running it.
+
+---
+
+## Decision 8: Preference Cache Strategy
+
+### Option A: Redis with TTL (Recommended — already covered in architecture)
+**NeoBank interview recommendation:** Standard choice. TTL=5min. DB fallback on miss.
+
+---
+
+### Option B: Memcached for preference cache
+**How it works:** Simple key-value cache for user preferences. Key = `pref:{user_id}:{type}:{channel}`. Value = `enabled` or `disabled`. Set with TTL.
+
+**Pros:**
+- Simpler than Redis: no data structures needed for preference cache (just get/set)
+- Multi-threaded: can use all CPU cores (Redis is single-threaded per shard)
+- Lower memory overhead per entry than Redis
+
+**Cons:**
+- No persistence — cache is lost on restart (acceptable since DB is the source of truth)
+- No data structures — cannot store complex preference objects without serialization
+- No replication built-in
+
+**When to choose:** If you already run Memcached for other use cases and don't need Redis for anything else. In practice, if you're using Redis for the preference TTL + deduplication, there's no reason to add Memcached.
+
+**NeoBank interview recommendation:** Redis is already in the stack. No reason to operate both. Mention Memcached as a simpler alternative if Redis weren't present.
+
+---
+
+### Option C: Local L1/L2 cache hierarchy (Caffeine + Redis)
+**How it works:** In-process Caffeine cache (L1) with 30-second TTL per JVM instance. On L1 miss: read from Redis (L2). On L2 miss: read from PostgreSQL. Write-through to both L1 and L2 on preference update.
+
+**Pros:**
+- L1 eliminates Redis round trips for hot preferences (users making many transactions quickly)
+- At 20K notifications/s, 10 Notification Service instances → each instance serves 2K/s → many repeated user lookups → high L1 hit rate
+- Reduces Redis load by ~80% (estimated based on request locality)
+
+**Cons:**
+- Up to 30-second stale window at L1 — if user opts out, they might receive 1-2 more notifications before L1 expires
+- More complex invalidation: must clear both L1 (local) and L2 (Redis) on preference change
+
+**When to choose:** At high notification volume where Redis becomes a hot spot. A Caffeine L1 cache is a JVM library — zero infrastructure cost.
+
+**NeoBank interview recommendation:** Worth mentioning as a scaling optimization. The 30-second stale window is acceptable for preferences (opt-out takes effect within 30s). OTP notifications bypass the preference cache entirely.

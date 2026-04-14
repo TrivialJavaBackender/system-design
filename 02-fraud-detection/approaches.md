@@ -103,6 +103,68 @@ ZCARD tx_count:user_123:1h
 
 ---
 
+### Option D: Hazelcast IMDG (In-Memory Data Grid)
+**How it works:** Distributed in-memory data grid. Data is automatically partitioned and replicated across nodes. Supports distributed maps, queues, and entry processors. Entry processors execute atomically on the node holding the data — no network round trip for read-modify-write.
+
+**Pros:**
+- Distributed: data is sharded across the cluster — no single Redis node bottleneck
+- Entry processors allow atomic read-modify-write on a single item without locks
+- Supports Near Cache (L1 local cache per JVM) — sub-microsecond reads for hot data
+- Java-native: integrates well with Spring Boot microservices
+- SQL querying over distributed maps
+
+**Cons:**
+- Java-only ecosystem — less useful in polyglot environments
+- More complex to operate than Redis (requires JVM tuning, cluster coordination)
+- Less mature tooling than Redis for time-series patterns (ZSET equivalent is manual)
+- More expensive operationally than managed Redis (Elasticache)
+
+**When to choose:** If you're a Java shop and need atomic distributed compute (not just storage). Entry processors eliminate the check-then-set race condition without Lua scripts.
+
+**NeoBank interview recommendation:** Mention as a more Java-native alternative to Redis. In practice, Redis + Lua scripts covers the same atomic operations with less operational complexity.
+
+---
+
+### Option E: Apache Ignite
+**How it works:** Distributed in-memory computing platform. Combines in-memory data storage with distributed SQL and compute. Data is partitioned across nodes. Supports ACID transactions across partitions (2PC internally).
+
+**Pros:**
+- ACID transactions across distributed partitions — unlike Redis
+- Built-in SQL support on in-memory data (useful for complex feature queries)
+- Collocated processing: compute runs where the data is, minimizing network transfer
+- Tiered storage: can persist to disk (RocksDB) while serving from memory
+
+**Cons:**
+- Much more complex than Redis to operate
+- Distributed ACID = 2PC overhead — latency increases under cross-partition transactions
+- Heavyweight: requires significant memory and tuning
+- Smaller community than Redis
+
+**When to choose:** When you need distributed ACID transactions on in-memory data at scale — for example, if fraud detection needs to atomically update multiple user features across partitions. Niche use case.
+
+**NeoBank interview recommendation:** Overkill for feature storage. Redis ZSET + Lua script handles the atomic update pattern. Ignite adds 2PC complexity that isn't needed here.
+
+---
+
+### Option F: ScyllaDB for velocity counters
+**How it works:** ScyllaDB supports counters (increment/decrement operations on columns) with tunable consistency. A `counter` column type in ScyllaDB can be incremented atomically. At 10K RPS, ScyllaDB can handle velocity counter updates without contention.
+
+**Pros:**
+- Distributed: no single Redis node as a hot spot
+- Persistent: counter values survive restarts without explicit persistence config
+- High throughput: ScyllaDB is designed for millions of writes/s
+
+**Cons:**
+- ScyllaDB counters are eventually consistent by default — a consistency window exists
+- Less expressive than Redis ZSET for sliding window queries (ScyllaDB counters are just numbers, not timestamped entries)
+- Operational overhead vs Redis
+
+**When to choose:** At scale beyond Redis capacity (>1M users active simultaneously with high write rates). For NeoBank's scale, Redis is sufficient.
+
+**NeoBank interview recommendation:** A valid alternative at extreme scale. For 10K RPS, Redis handles it comfortably. Mention ScyllaDB counters if asked "how would you scale beyond Redis?"
+
+---
+
 ## Decision 3: Real-time vs Near-real-time vs Batch Scoring
 
 ### Option A: Real-time Synchronous Scoring (Recommended for card auth)
@@ -189,6 +251,35 @@ ZCARD tx_count:user_123:1h
 
 ## Decision 6: Communication Pattern
 
+## Decision 6a: Rule and Model Configuration Cache
+
+### Option A: Redis cache with write-through (Recommended)
+**How it works:** Fraud rules stored in PostgreSQL. On rule change: write to DB, immediately update Redis. Service reads rules from Redis on startup and caches locally. Redis TTL = 5 minutes as safety net.
+
+**NeoBank interview recommendation:** Write-through ensures rule changes propagate within seconds. The Redis TTL is a fallback, not the primary freshness mechanism.
+
+---
+
+### Option B: Hazelcast Near Cache for rule configuration
+**How it works:** Rules stored in a Hazelcast distributed map. Each Fraud Service JVM has a Near Cache copy. On rule update, Hazelcast sends invalidation to all Near Cache holders automatically. Rules are served from JVM memory (sub-microsecond) with guaranteed consistency.
+
+**Pros:** True consistency: Hazelcast invalidation is synchronous — rule changes propagate in <10ms to all instances. No TTL-based staleness.
+**Cons:** Hazelcast cluster to operate. JVM-only.
+
+**NeoBank interview recommendation:** The invalidation guarantee is a real advantage over TTL-based Redis for fraud rules (a rule update that doesn't take effect for 5 minutes could allow fraud). Mention this trade-off explicitly.
+
+---
+
+### Option C: Apache Ignite as the feature store + rule cache
+**How it works:** Apache Ignite serves both as the real-time feature store (velocity counters in distributed memory) and the rule configuration cache. SQL queries over in-memory data for complex rule evaluation.
+
+**Pros:** One system for features + rules. SQL rule evaluation: `SELECT rule_id FROM rules WHERE user.country = 'RU' AND tx.amount > 1000 AND user.tx_count_1h > 5` runs in-memory with sub-millisecond latency.
+**Cons:** Significant operational complexity. JVM-only. Ignite's distributed SQL has limitations compared to PostgreSQL.
+
+**NeoBank interview recommendation:** Interesting for complex rule evaluation, but Redis ZSET + in-process rule evaluation (rule conditions evaluated in application code against Redis-fetched features) is simpler and sufficient.
+
+---
+
 ### Option A: Synchronous REST for scoring, Async SQS for events (Recommended)
 **How it works:** Payment Service calls Fraud Service synchronously for the APPROVE/DECLINE decision. Fraud Service publishes assessment events to SQS asynchronously for downstream consumers.
 
@@ -206,3 +297,59 @@ ZCARD tx_count:user_123:1h
 **Cons:** Proto schema management. More complex tooling. ~95ms budget still comfortably met with REST.
 
 **NeoBank interview recommendation:** Not worth the complexity. REST is fine for this use case. Only consider gRPC if REST latency is consistently within 10ms of the budget.
+
+---
+
+### Option C: Apache Pulsar for fraud events
+**How it works:** Fraud assessment events published to Pulsar topics. Consumer groups for case management, analytics, and model training pipelines can each read independently and replay from any offset.
+
+**Pros:**
+- Multiple independent consumers replaying from different offsets (training pipeline needs last 30 days; analytics needs last 7 days)
+- Tiered storage: old fraud events automatically moved to S3 — useful since chargeback labels can arrive 120 days later
+- Delayed delivery: schedule a re-assessment event 24 hours after a REVIEW decision
+
+**Cons:** Complex to operate (brokers + BookKeeper). Overkill if SQS handles the fan-out.
+
+**When to choose:** If the ML training pipeline needs to replay 30 days of fraud assessment events and the analytics team needs to replay independently. Pulsar's multiple consumer groups with replay is cleaner than SQS for this.
+
+**NeoBank interview recommendation:** Mention when the ML team needs replay semantics. Otherwise SQS for the primary event bus.
+
+---
+
+### Option D: Redis Streams for real-time fraud event bus
+**How it works:** Payment service writes `XADD fraud:events * payment_id pay_123 amount 5000 ...` to a Redis Stream. Fraud service consumer group reads with `XREADGROUP`. Case management service reads the same stream via a separate consumer group.
+
+**Pros:** Already in your infrastructure (Redis is the feature store). Zero additional broker to operate. Sub-millisecond event delivery.
+**Cons:** Memory-limited — events must be trimmed. Not suitable for replay of months of history.
+
+**NeoBank interview recommendation:** Good for the real-time fraud signal pipeline (payment → fraud scoring → case creation). Not for long-term event replay.
+
+---
+
+## Decision 7: Case Management Database
+
+### Option A: PostgreSQL (Recommended)
+**How it works:** `fraud_cases` table with case status, assigned analyst, resolution, and links to fraud assessments and original transactions.
+
+**Pros:** ACID transactions for case status updates. Relational queries (e.g., "all open cases assigned to analyst X, ordered by amount"). Familiar tooling for support teams.
+
+**NeoBank interview recommendation:** Right answer for case management. Case data is relational and requires ACID.
+
+---
+
+### Option B: MongoDB
+**How it works:** Each fraud case stored as a document. Case history (notes, status changes, evidence) stored as nested arrays within the document. Flexible schema accommodates different fraud types (card fraud vs account takeover) with different evidence structures.
+
+**Pros:**
+- Flexible schema: card fraud cases have different evidence fields than account takeover cases — MongoDB handles this without NULL columns
+- Rich document queries: query cases by nested evidence fields
+- Native array operations: push new timeline entries without separate JOIN table
+
+**Cons:**
+- Multi-document transactions needed for atomic case + assessment updates (adds overhead)
+- Joins replaced by application-level lookups
+- Less familiar to most financial engineering teams
+
+**When to choose:** If fraud case documents have highly variable schemas across fraud types, and the volume of schema variations makes relational modeling awkward (many nullable columns or complex inheritance).
+
+**NeoBank interview recommendation:** Acceptable alternative to PostgreSQL for case management. PostgreSQL with JSONB for the evidence field gives you the same flexibility without the operational overhead of a separate database.

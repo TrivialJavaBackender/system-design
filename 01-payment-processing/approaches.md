@@ -54,6 +54,88 @@
 
 ---
 
+### Option D: CockroachDB
+**How it works:** Distributed SQL database compatible with the PostgreSQL wire protocol. Automatically shards data across nodes. Multi-region active-active with serializable isolation.
+
+**Pros:**
+- Horizontal scaling with ACID guarantees (unlike Cassandra)
+- Multi-region writes without application-level Saga for cross-region transfers
+- PostgreSQL-compatible — minimal code change from PostgreSQL
+- Automatic rebalancing and failover
+
+**Cons:**
+- Higher write latency than single-node PostgreSQL (consensus overhead, typically +5-15ms)
+- More expensive to operate than managed PostgreSQL (RDS)
+- Serializable isolation comes at a cost under contention
+- Less mature ecosystem than PostgreSQL for fintech tooling
+
+**When to choose:** If NeoBank expands to multiple geographic regions and needs active-active writes in EU + US + APAC without managing Patroni or Aurora Global Database. Not needed at single-region scale.
+
+**NeoBank interview recommendation:** Worth mentioning for multi-region expansion. At current single-region scale, PostgreSQL is simpler and cheaper.
+
+---
+
+### Option E: ScyllaDB
+**How it works:** Drop-in replacement for Cassandra, rewritten in C++. Same CQL interface but dramatically lower latency (sub-millisecond P99) and higher throughput due to shard-per-core architecture.
+
+**Pros:**
+- 10x lower latency than Cassandra at the same throughput
+- Better predictability under load (no JVM GC pauses)
+- Cassandra-compatible — same data model
+
+**Cons:**
+- Shares Cassandra's core limitation: no multi-row atomic transactions
+- Eventual consistency by default — same double-spend risks as Cassandra
+- Not suitable for the payment ledger (balance updates)
+
+**When to choose:** Append-only audit log or transaction history at massive scale (100M+ writes/day), where you need Cassandra semantics but need the performance Cassandra can't deliver.
+
+**NeoBank interview recommendation:** Same recommendation as Cassandra — use only for immutable history tables, never for balance updates.
+
+---
+
+### Option F: MongoDB
+**How it works:** Document store. Stores records as BSON (JSON-like) documents. Supports multi-document transactions since v4.0.
+
+**Pros:**
+- Flexible schema — useful for payments with variable metadata (card, bank transfer, crypto have different fields)
+- Multi-document ACID transactions (since v4.0)
+- Horizontal sharding built-in
+
+**Cons:**
+- Default read preference is eventual consistency — must explicitly set `readConcern: "majority"` for strong reads
+- Multi-document transactions are slower than single-document operations
+- No native support for `CHECK (balance >= 0)` — application must enforce
+- Not the natural model for relational financial data (accounts have relationships)
+
+**When to choose:** If payment records have highly variable structure (many different payment types with different metadata). Even then, JSONB in PostgreSQL gives you the same flexibility.
+
+**NeoBank interview recommendation:** PostgreSQL with JSONB covers the schema flexibility use case without giving up ACID. Mention MongoDB as an option, explain why PostgreSQL is chosen.
+
+---
+
+### Option G: DynamoDB
+**How it works:** Managed key-value/document store from AWS. Single-table design with partition key + sort key. Provisioned or on-demand capacity.
+
+**Pros:**
+- Fully managed — no cluster to operate
+- Scales to millions of writes/s with provisioned capacity
+- Sub-millisecond reads by primary key
+- Multi-region replication with Global Tables
+
+**Cons:**
+- Single-table design is counterintuitive — joins are not supported
+- Transactions limited to 25 items per request (TransactWriteItems)
+- No aggregate functions (SUM, COUNT) — must compute in application
+- Querying by non-key attributes requires Global Secondary Indexes (expensive)
+- Eventually consistent reads by default
+
+**When to choose:** If you're all-in on AWS and need a managed NoSQL store for a specific access pattern (e.g., idempotency key lookup by primary key only). NOT for the payment ledger.
+
+**NeoBank interview recommendation:** Good for auxiliary tables (idempotency key store, token store) where the access pattern is purely key-value. Wrong for the payment ledger.
+
+---
+
 ## Decision 2: Consistency Model
 
 ### Option A: Strong Consistency (Recommended for money movement)
@@ -125,6 +207,110 @@
 **Cons:** Operationally complex, requires Kafka cluster management or MSK costs, overkill for simple fan-out.
 
 **NeoBank interview recommendation:** OVERKILL for payment notifications. If an interviewer pushes back and asks "what if you needed replay?" — then say: "At that point I'd consider Kafka, but SQS with a reasonable retention period covers most cases."
+
+---
+
+### Option D: Apache Pulsar
+**How it works:** Distributed messaging and streaming platform. Separates compute (brokers) from storage (Apache BookKeeper). Supports both queueing and streaming semantics on the same topic. Tiered storage offloads old messages to S3 automatically.
+
+**Pros:**
+- Unified queue + stream: consumers can use competing-consumer (SQS-style) or fan-out (Kafka-style) on the same topic
+- Tiered storage: old messages automatically moved to S3 at near-zero cost — effectively infinite retention
+- Multi-tenancy built-in: isolated namespaces per team within one cluster
+- Geo-replication across regions with a simple configuration flag
+- Better support for delayed message delivery than Kafka (useful for scheduled notifications)
+
+**Cons:**
+- Complex architecture: brokers + ZooKeeper + BookKeeper — three subsystems to operate
+- Less mature ecosystem than Kafka
+- Lower adoption than SQS/Kafka — smaller community, fewer client libraries
+
+**When to choose:** If you need both SQS-style fan-out AND Kafka-style replay on the same event stream, and you want tiered storage. For payment events that need to be consumed by many services (notifications, fraud, analytics, reconciliation) — Pulsar handles this in one topic.
+
+**NeoBank interview recommendation:** A legitimate Kafka alternative worth mentioning. In practice, SQS/SNS covers the fan-out + queue pattern for payments. Bring up Pulsar if asked "what else besides Kafka could you use?"
+
+---
+
+### Option E: Redis Streams
+**How it works:** A Redis data structure (`XADD`, `XREAD`, `XACK`) that provides a persistent append-only log within Redis. Consumer groups allow multiple workers to read from the same stream. Supports message acknowledgment and redelivery of unacknowledged messages.
+
+**Pros:**
+- Already in your stack: if you're using Redis for caching, Redis Streams adds messaging with zero new infrastructure
+- Sub-millisecond latency: Redis is the fastest message bus available
+- Consumer groups: multiple services can consume the same stream independently
+- Message persistence: messages stay in the stream until explicitly trimmed
+- Simple deployment: no separate broker cluster
+
+**Cons:**
+- Data lives in Redis memory — limited by RAM (can trim old messages, but then you lose replay)
+- Redis is single-threaded per shard — very high write rates can saturate a shard
+- Not designed for high-throughput persistent streaming (use Kafka for millions of events/s)
+- Durability depends on Redis persistence config (AOF/RDB)
+
+**When to choose:** For low-to-medium volume event streams within a service or between a few services, where you already have Redis deployed. Example: the payment outbox table → Redis Stream → notification worker, all within the payments domain.
+
+**NeoBank interview recommendation:** Excellent choice for inter-service communication within a bounded context where you don't want to run a separate broker. Not a replacement for SQS/Kafka at the system-wide event bus level.
+
+---
+
+### Option F: NATS JetStream
+**How it works:** NATS is an ultra-lightweight messaging system. JetStream adds persistence, at-least-once delivery, and consumer groups on top of the core NATS pub/sub. Written in Go. Single binary.
+
+**Pros:**
+- Extremely low latency: sub-millisecond end-to-end (faster than Kafka or SQS)
+- Simple to operate: single binary, no ZooKeeper, no BookKeeper
+- Small footprint: can run on minimal hardware
+- At-least-once delivery with acknowledgments and redelivery
+
+**Cons:**
+- Smaller ecosystem than Kafka or SQS
+- Less proven at very high scale (>1M msg/s) compared to Kafka
+- Limited tooling for monitoring compared to Kafka + Confluent platform
+- Not available as a managed cloud service (AWS/GCP/Azure)
+
+**When to choose:** For internal microservice communication where latency is paramount and you want simplicity. NATS JetStream shines for request/reply patterns and internal event buses.
+
+**NeoBank interview recommendation:** Mention for the internal microservice event bus at very low latency. Not the default choice — SQS/SNS is simpler for the primary use case.
+
+---
+
+### Option G: Google Cloud Pub/Sub
+**How it works:** Fully managed messaging service on GCP. Topics with multiple subscriptions. At-least-once delivery. Scales automatically. Dead-letter topics, message ordering per key.
+
+**Pros:**
+- Fully managed: no cluster to operate (like SQS but on GCP)
+- Message ordering by ordering key (like SQS FIFO but at higher scale)
+- Push subscriptions: Pub/Sub can POST messages to an HTTP endpoint
+- Global: messages replicated globally automatically
+
+**Cons:**
+- GCP-only: vendor lock-in to Google Cloud
+- Higher latency than SQS for simple use cases (~100ms+ vs ~1ms for SQS)
+- Cost model can be surprising at high volume (all bytes in + out are billed)
+
+**When to choose:** If you're on GCP. Functionally equivalent to SQS/SNS for the notification fan-out pattern.
+
+**NeoBank interview recommendation:** Equivalent to SQS. Mention if the interviewer asks about GCP or multi-cloud. For AWS deployments, SQS is simpler.
+
+---
+
+### Option H: AWS EventBridge
+**How it works:** Serverless event bus that routes events from AWS services, custom applications, or SaaS providers to targets (Lambda, SQS, Step Functions, etc.). Events are filtered by content using rule patterns.
+
+**Pros:**
+- Content-based routing without code: define rules like `{ "source": ["payment"], "detail.status": ["FAILED"] }` → route to specific SQS queue
+- Integrates with 200+ AWS services and SaaS providers
+- Schema registry: discover and validate event schemas
+
+**Cons:**
+- Maximum throughput: 10K events/s per bus (can request higher)
+- Latency: ~100ms+ — not suitable for synchronous flows
+- Rule evaluation adds latency vs direct SQS publish
+- Limited DLQ configuration
+
+**When to choose:** When you need content-based routing across many services and want zero routing code. Replace SNS + subscription filters with EventBridge rules for more expressive routing.
+
+**NeoBank interview recommendation:** A more expressive alternative to SNS for event routing. Worth mentioning as "instead of SNS filter policies, I could use EventBridge rules for content-based routing." Not for the critical payment path.
 
 ---
 
@@ -260,6 +446,67 @@ If not found: process and store
 **Cons:** Slightly stale data — acceptable for history display, not for balance checks.
 
 **NeoBank interview recommendation:** Use Redis read cache for payment history. Never for balance writes.
+
+---
+
+### Option C: Memcached for payment status reads
+**How it works:** After a payment is settled, store status in Memcached: `SET pay_01HXYZ SETTLED 300`. Clients polling for payment status hit Memcached first.
+
+**Pros:** Simpler than Redis for this use case (no data structures needed, just key-value). Multi-get: fetch status of multiple payments in one round trip (useful for bulk status queries). Multi-threaded: handles high read concurrency better than single-threaded Redis.
+**Cons:** No persistence. No pub/sub (can't push status updates). No data structures.
+
+**NeoBank interview recommendation:** Valid for payment status polling cache. If Redis is already deployed, use it. Only add Memcached if you specifically need multi-threaded read performance at very high read concurrency.
+
+---
+
+### Option D: Write-through caching pattern
+**How it works:** Every write to PostgreSQL simultaneously writes to the cache. The cache is always up-to-date — no TTL expiry needed. Cache miss only on cold start or eviction.
+
+```
+write_to_db(payment)
+cache.set(payment.id, payment)  # synchronous, same transaction context
+```
+
+**Pros:** Cache always consistent with DB. No stale data. No cache miss after first population.
+**Cons:** Every write adds cache latency. If cache write fails after DB write, they diverge — must handle carefully (write cache inside a finally block, or accept temporary inconsistency).
+
+**When to choose:** For payment status: write-through ensures any status poll after a status change always gets fresh data from cache. Eliminates the TTL stale window problem.
+
+**NeoBank interview recommendation:** Write-through is the right pattern for payment status cache. TTL becomes a safety net (eviction recovery) rather than the primary freshness mechanism.
+
+---
+
+### Option E: Write-behind (write-back) caching pattern
+**How it works:** Writes go to cache first. Cache asynchronously writes to the database in batches. Reads from cache (always current). Database is eventually consistent.
+
+**Pros:** Dramatically reduces write latency (write to memory, return immediately). Batching reduces DB I/O.
+**Cons:** Data loss risk: if cache fails before flushing, recent writes are lost. Not acceptable for financial transactions.
+
+**NeoBank interview recommendation:** NEVER for payment data. Data loss is unacceptable in fintech. Write-behind is for non-critical bulk writes (e.g., analytics counters, page view counts).
+
+---
+
+### Option F: L1/L2 cache hierarchy (Caffeine + Redis)
+**How it works:** In-process Caffeine cache (L1, TTL=5s) per application node. Redis (L2, TTL=30s) shared across all nodes. Read path: L1 → L2 → DB. Write path: write to DB, invalidate L2, L1 expires naturally on TTL.
+
+```java
+// Caffeine L1 cache
+Cache<String, Payment> l1 = Caffeine.newBuilder()
+    .expireAfterWrite(5, SECONDS)
+    .maximumSize(10_000)
+    .build();
+
+Payment get(String paymentId) {
+    return l1.get(paymentId, id ->
+        redis.get(id, () ->
+            db.findById(id)));
+}
+```
+
+**Pros:** L1 eliminates Redis round trips for hot payments (e.g., a payment being polled every second by a merchant dashboard). At 10K RPS with locality, 80%+ L1 hit ratio is achievable. Redis load reduced by 5-10x.
+**Cons:** L1 staleness: up to 5 seconds. Acceptable for payment history display, not for authorization.
+
+**NeoBank interview recommendation:** Mention for read-heavy endpoints (payment history, status polling). The L1/L2 hierarchy is a standard performance pattern for high-RPS services.
 
 ---
 
